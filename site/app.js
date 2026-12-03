@@ -721,11 +721,19 @@ function monthGrid(m, ed) {
 const PE = window.PhotoEdit;
 const adjFor = (slot) => { const a = state.adjust[slot]; return a && a.id === state.images[slot] ? a : null; };
 const zoneOf = (slot) => PE.zone(state.format, effPaper(), slot);
+const shapeOf = (slot) => `${slot === "cover" ? "cover" : "month"}-${state.format}`;
+/** How a page shows a picture before you touch it: the engine's automatic framing for that
+    page shape (precomputed in library.json), or measured here for your own photos. */
+const autoFrames = new Map();
 function baseParams(img, slot) {
   const z = zoneOf(slot), band = img && img.fit === "band";
-  return { fit: band ? "band" : "cover", zoom: (img && img.zoom) || 1,
-    angle: band ? 0 : PE.angleFor(img && img.rotate, img && img.axis, z.w, z.h),
-    focus: (img && img.focus) || null, tone: Object.assign({}, PE.TONE) };
+  const fr = img && img.frame && img.frame[shapeOf(slot)];
+  const own = img && autoFrames.get(`${img.id}|${shapeOf(slot)}`);
+  return { fit: band ? "band" : "cover",
+    zoom: band ? (img.zoom || 1) : fr ? fr[2] : own ? own.zoom : (img && img.zoom) || null,
+    angle: band ? 0 : fr ? fr[3] : PE.angleFor(img && img.rotate, img && img.axis, z.w, z.h),
+    focus: band ? (img.focus || null) : fr ? [fr[0], fr[1]] : own ? own.focus : (img && img.focus) || null,
+    soft: 0.06, backdrop: "blur", tone: Object.assign({}, PE.TONE) };
 }
 const paramsFor = (slot) => { const a = adjFor(slot); return a ? JSON.parse(JSON.stringify(a)) : baseParams(imgInfo(state.images[slot]), slot); };
 
@@ -772,6 +780,7 @@ async function framed(img, slot, p, cssW) {
     const el = await loadEditable(img);
     const z = zoneOf(slot), src = tonedFor(img, el, p.tone);
     const L = PE.layout(src, z, p, cacheOf(src));
+    if (!L.band && !p.focus) autoFrames.set(`${img.id}|${shapeOf(slot)}`, { focus: L.focus, zoom: L.zoom });
     const cv = document.createElement("canvas");
     cv.width = Math.round(Math.min(1400, cssW * (devicePixelRatio || 1)));
     cv.height = Math.round((cv.width * z.h) / z.w);
@@ -911,14 +920,23 @@ function edReadouts(L, src, z) {
   for (const [k, el] of Object.entries(ed.outs || {})) el.textContent = ed.fmt[k](edGet(k));
   for (const [k, el] of Object.entries(ed.ins || {})) if (document.activeElement !== el) el.value = edGet(k);
   $("#ed-auto-pos").disabled = !ed.p.focus;
+  ed.fitZoom = L.fit || 1;
+  const zi = ed.ins && ed.ins.zoom;
+  if (zi && !L.band) zi.min = Math.max(0.25, Math.min(0.9, +(L.fit * 0.8).toFixed(2)));
+  for (const r of $$("#ed-panel input[name=ed-bd]")) r.checked = r.value === (ed.p.backdrop || "blur");
+  $("#ed-out").hidden = L.band;
   $("#ed-apply").disabled = img.source === "own" && full && ed.ppi < 120;
   $("#ed-own-warn").hidden = !$("#ed-apply").disabled;
   for (const r of $$("#ed-panel input[name=ed-fit]")) r.checked = r.value === ed.p.fit;
   $("#ed-rot").hidden = ed.p.fit === "band";
 }
-const edGet = (k) => (k in PE.TONE ? ed.p.tone[k] : ed.p[k]);
+const edGet = (k) => (k in PE.TONE ? ed.p.tone[k] : k === "zoom" ? (ed.p.zoom ?? (ed.L && ed.L.zoom) ?? 1) : k === "soft" ? (ed.p.soft ?? 0.06) : ed.p[k]);
 function edSet(k, v) {
-  if (k in PE.TONE) ed.p.tone[k] = v; else ed.p[k] = v;
+  if (k in PE.TONE) ed.p.tone[k] = v;
+  else {
+    if (k === "zoom" && !ed.p.focus && ed.L && !ed.L.band) ed.p.focus = ed.L.focus.slice();  // keep the spot, change the size
+    ed.p[k] = v;
+  }
   edDraw();
 }
 /** The controls: framing, light and colour, each a labelled slider (double-click resets). */
@@ -937,7 +955,20 @@ function edPanel() {
   };
   const band = ed.p.fit === "band";
   $("#ed-framing").replaceChildren(
-    row("zoom", "Zoom", 1, band ? 6 : 4, 0.01, (v) => `${(+v).toFixed(2)}×`, 1),
+    row("zoom", "Zoom", band ? 1 : 0.25, band ? 6 : 4, 0.01, (v) => `${(+v).toFixed(2)}×`, 1),
+    h("div", { class: "ed-btns" },
+      band ? null : h("button", { type: "button", class: "chip", title: "Zoom out until the whole picture shows",
+        onclick: () => { ed.p.focus = [0.5, 0.5]; ed.p.zoom = +(ed.fitZoom || 1).toFixed(3); edDraw(); } }, "Fit whole picture"),
+      band ? null : h("button", { type: "button", class: "chip", title: "Fill the whole area (crops the picture)",
+        onclick: () => { if (ed.L && !ed.p.focus) ed.p.focus = ed.L.focus.slice(); ed.p.zoom = 1; edDraw(); } }, "Fill the area"),
+      h("button", { type: "button", class: "chip", id: "ed-auto-pos", title: "The automatic framing: position and zoom",
+        onclick: () => { ed.p.focus = null; ed.p.zoom = ed.p.fit === "band" ? 1 : null; edDraw(); } }, "Auto frame")),
+    h("div", { id: "ed-out" },
+      row("soft", "Soft edges", 0, 0.25, 0.005, (v) => `${Math.round(v * 100)}`, 0.06),
+      h("div", { class: "ed-bd-row" }, h("span", {}, "Around the photo"),
+        h("div", { class: "seg ed-bd", role: "radiogroup", "aria-label": "What shows around a zoomed-out photo" },
+          ...[["blur", "Blurred photo"], ["dark", "Dark sky"]].map(([v, t]) => h("label", {},
+            h("input", { type: "radio", name: "ed-bd", value: v, onchange: () => { ed.p.backdrop = v; edDraw(); } }), h("span", {}, t)))))),
     h("div", { id: "ed-rot" },
       row("angle", "Rotate", -180, 180, 0.1, (v) => `${(+v).toFixed(1)}°`, 0),
       h("div", { class: "ed-btns" },
@@ -946,12 +977,13 @@ function edPanel() {
         h("button", { type: "button", class: "chip", onclick: () => edSet("angle", 0) }, "Level"),
         ed.img.axis ? h("button", { type: "button", class: "chip", title: "Lay the galaxy along the long side",
           onclick: () => { const z = zoneOf(ed.slot); edSet("angle", PE.angleFor("auto", ed.img.axis, z.w, z.h)); } }, "Align galaxy") : null)),
-    h("div", { class: "ed-btns" },
-      h("button", { type: "button", class: "chip", id: "ed-auto-pos", onclick: () => edSet("focus", null) }, "Centre on subject")));
+  );
   $("#ed-light").replaceChildren(
     row("exposure", "Exposure", -2, 2, 0.05, (v) => `${v > 0 ? "+" : ""}${(+v).toFixed(2)} EV`, 0),
     row("black", "Black point", 0, 0.3, 0.005, (v) => `${Math.round(v * 100)}`, 0),
-    row("contrast", "Contrast", -0.5, 0.8, 0.01, pct, 0));
+    row("contrast", "Contrast", -0.5, 0.8, 0.01, pct, 0),
+    row("shadows", "Shadows", -1, 1, 0.01, pct, 0),
+    row("highlights", "Highlights", -1, 1, 0.01, pct, 0));
   $("#ed-colour").replaceChildren(
     row("saturation", "Saturation", 0, 2, 0.01, (v) => `${Math.round(v * 100)}%`, 1),
     row("warmth", "Warmth", -1, 1, 0.01, pct, 0));
@@ -988,10 +1020,11 @@ function edPointer(cv) {
       fy -= (dy * ch) / ((L.bandH * r.width) / z.w) / sh;
       fx = Math.min(1, Math.max(0, fx)); fy = Math.min(1, Math.max(0, fy));
     } else {
-      const [, , bw, bh] = L.box, sc = Math.max(z.w / bw, z.h / bh) * (ed.p.zoom || 1);
-      fx -= (dx * z.w) / r.width / (bw * sc);
-      fy -= (dy * z.h) / r.height / (bh * sc);
-      const rg = PE.focusRange(bw, bh, z.w, z.h, ed.p.zoom);
+      const [, , bw, bh] = L.box, P = L.P;
+      const dzx = (dx * z.w) / r.width, dzy = (dy * z.h) / r.height;
+      fx -= P.cropX ? dzx / P.nw : z.w - P.dst[2] > 1 ? dzx / (z.w - P.dst[2]) : 0;
+      fy -= P.cropY ? dzy / P.nh : z.h - P.dst[3] > 1 ? dzy / (z.h - P.dst[3]) : 0;
+      const rg = PE.focusRange(bw, bh, z.w, z.h, L.zoom);
       fx = Math.min(rg.x[1], Math.max(rg.x[0], fx)); fy = Math.min(rg.y[1], Math.max(rg.y[0], fy));
     }
     ed.p.focus = [+fx.toFixed(4), +fy.toFixed(4)];
@@ -1000,12 +1033,15 @@ function edPointer(cv) {
   const zoomAt = (k, cx, cy) => {
     const L = ed.L, r = cv.getBoundingClientRect();
     if (!L) return;
-    const old = ed.p.zoom || 1, nz = Math.min(zoomMax(), Math.max(1, old * k));
+    const old = ed.p.zoom || L.zoom || 1;
+    const nz = Math.min(zoomMax(), Math.max(L.band ? 1 : +($("#ed-zoom")?.min || 0.25), old * k));
     if (nz === old) return;
     // keep the point under the pointer where it is
     const u = (cx - r.left) / r.width, v = (cy - r.top) / r.height;
     let [fx, fy] = L.focus;
-    if (!L.band) {
+    if (!L.band && (old < 1 || nz < 1)) {  // zoomed out: shrink or grow in place
+      fx = L.focus[0]; fy = L.focus[1];
+    } else if (!L.band) {
       const [, , bw, bh] = L.box, [wx, wy, ww, wh] = L.win;
       const X = wx + u * ww, Y = wy + v * wh, nww = (ww * old) / nz, nwh = (wh * old) / nz;
       fx = (X - u * nww + nww / 2) / bw; fy = (Y - v * nwh + nwh / 2) / bh;
@@ -1042,7 +1078,7 @@ function edPointer(cv) {
   cv.addEventListener("pointerup", up);
   cv.addEventListener("pointercancel", up);
   cv.addEventListener("wheel", (e) => { e.preventDefault(); zoomAt(Math.exp(-e.deltaY * 0.0015), e.clientX, e.clientY); }, { passive: false });
-  cv.addEventListener("dblclick", () => { ed.p.focus = null; ed.p.zoom = 1; edDraw(); });
+  cv.addEventListener("dblclick", () => { ed.p.focus = null; ed.p.zoom = ed.p.fit === "band" ? 1 : null; edDraw(); });
   cv.addEventListener("keydown", (e) => {
     const r = cv.getBoundingClientRect(), step = e.shiftKey ? 40 : 8;
     const k = { ArrowLeft: [step, 0], ArrowRight: [-step, 0], ArrowUp: [0, step], ArrowDown: [0, -step] }[e.key];
@@ -1055,11 +1091,14 @@ function edApply() {
   const p = ed.p, slot = ed.slot;
   const tone = {};
   for (const [k, v] of Object.entries(PE.TONE)) tone[k] = +(+(p.tone[k] ?? v)).toFixed(3);
-  const out = { id: ed.img.id, fit: p.fit, zoom: +(+p.zoom || 1).toFixed(3), angle: p.fit === "band" ? 0 : +(+p.angle || 0).toFixed(2),
-    focus: p.focus ? p.focus.map((v) => +v.toFixed(4)) : null, tone };
+  const L = ed.L || {};
+  const focus = p.focus || L.focus || null;  // resolved, so the print matches what you saw
+  const out = { id: ed.img.id, fit: p.fit, zoom: +(+(p.zoom ?? L.zoom ?? 1)).toFixed(3), angle: p.fit === "band" ? 0 : +(+p.angle || 0).toFixed(2),
+    focus: focus ? focus.map((v) => +(+v).toFixed(4)) : null, soft: +(+(p.soft ?? 0.06)).toFixed(3), backdrop: p.backdrop || "blur", tone };
   const base = baseParams(ed.img, slot);
-  const same = out.fit === base.fit && Math.abs(out.zoom - (base.zoom || 1)) < 1e-3 && Math.abs(out.angle - (base.angle || 0)) < 0.01
-    && JSON.stringify(out.focus) === JSON.stringify(base.focus) && !PE.toneChanged(out.tone);
+  const near = (a, b) => JSON.stringify((a || []).map((v) => +(+v).toFixed(3))) === JSON.stringify((b || []).map((v) => +(+v).toFixed(3)));
+  const same = out.fit === base.fit && Math.abs(out.zoom - (base.zoom ?? out.zoom)) < 1e-3 && Math.abs(out.angle - (base.angle || 0)) < 0.01
+    && (base.focus ? near(out.focus, base.focus) : !p.focus) && Math.abs(out.soft - 0.06) < 1e-3 && out.backdrop === "blur" && !PE.toneChanged(out.tone);
   if (same) delete state.adjust[slot];
   else {
     out.ppi = Object.assign({}, (state.adjust[slot] && state.adjust[slot].ppi) || {});
@@ -1079,7 +1118,7 @@ function bindEditor() {
   $("#ed-tone-reset").addEventListener("click", () => { ed.p.tone = Object.assign({}, PE.TONE); edDraw(); });
   $("#ed-text").addEventListener("change", () => $("#ed-page").classList.toggle("no-text", !$("#ed-text").checked));
   for (const r of $$("#ed-panel input[name=ed-fit]")) r.addEventListener("change", () => {
-    ed.p.fit = r.value; ed.p.focus = null; ed.p.zoom = 1;
+    ed.p.fit = r.value; ed.p.focus = null; ed.p.zoom = r.value === "band" ? 1 : null;
     if (r.value === "band") ed.p.angle = 0;
     edPanel(); edDraw();
   });
@@ -1535,9 +1574,13 @@ function makeSpec(pages, dpi) {
       i._key = i.id; i._ext = "jpg";
       if (urls.length && !fetches.some((f) => f.key === i._key)) fetches.push({ key: i._key, id: i.id, url: urls[0], alts: urls.slice(1) });
     }
-    const a = adjFor(s);
-    if (a) {  // your framing and tone from the photo editor
-      Object.assign(i, { fit: a.fit, zoom: a.zoom, rotate: a.fit === "band" ? null : (a.angle || null), focus: a.focus || null });
+    // exact framing for the engine: yours from the photo editor, else the automatic one
+    // this page shows (so the print matches the preview)
+    const a = adjFor(s) || baseParams(i, s);
+    if (i.id) {
+      Object.assign(i, { fit: a.fit, zoom: a.zoom || 1, rotate: a.fit === "band" ? null : +(a.angle || 0),
+        focus: a.focus || null, soft: a.soft ?? 0.06, backdrop: a.backdrop || "blur" });
+      if (a.fit !== "band" && a.focus == null && a.zoom == null) delete i.zoom;  // not measured yet: engine decides
       if (PE.toneChanged(a.tone)) i.adjust = a.tone; else delete i.adjust;
     }
     images[s] = i;

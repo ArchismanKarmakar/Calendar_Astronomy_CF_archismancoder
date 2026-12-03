@@ -80,6 +80,16 @@ RESOLVED = os.path.join(HERE, "data", "commons_resolved.json")
 GFDL_TEXT = os.path.join(HERE, "data", "licences", "fdl-1.3.txt")
 
 
+def effective_rotate(opt):
+    """How the engine turns a photo: your setting if there is one (a number, "auto" or 0),
+    otherwise galaxies are laid along the long side of their area ("auto"); space has no up.
+    Nebulae and landscapes keep their orientation."""
+    r = opt.get("rotate")
+    if r is None and "galaxy" in (opt.get("kind") or "").lower() and opt.get("fit") != "band":
+        return "auto"
+    return r
+
+
 def is_gfdl(img):
     return "GFDL" in (img.get("license") or "").upper()
 

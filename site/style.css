@@ -822,3 +822,6 @@ dialog::backdrop { background: rgba(0, 0, 0, .7); backdrop-filter: blur(4px); }
   .ed-view { padding: 10px; }
 }
 @media (max-width: 860px) { .ed-top .pk-heading h3 { font-size: 22px; } }
+.ed-bd-row { display: grid; gap: 7px; padding: 6px 0 2px; }
+.ed-bd-row > span { font-size: 13.5px; color: var(--dim); }
+.ed-bd { display: flex; } .ed-bd label { flex: 1; } .ed-bd span { width: 100%; justify-content: center; }

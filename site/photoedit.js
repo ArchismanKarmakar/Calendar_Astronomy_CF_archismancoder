@@ -7,7 +7,7 @@
   const PAPERS = { ISO: { wall: [841.89, 1190.55, 8.5], desk: [595.28, 419.53, 8.5] },
     US: { wall: [792, 1224, 9], desk: [612, 396, 9] } };
   const WALL_PHOTO = 0.5, DESK_PANEL = 0.46;
-  const TONE = { exposure: 0, black: 0, contrast: 0, warmth: 0, saturation: 1 };
+  const TONE = { exposure: 0, black: 0, contrast: 0, shadows: 0, highlights: 0, warmth: 0, saturation: 1 };
 
   /** The rectangle the photo is fitted to (build.background), in points with bleed,
       the whole page, and the printed width in inches for the sharpness check. */
@@ -24,6 +24,7 @@
   /** backgrounds.tone_lut: one table per channel (R, G, B). */
   function toneLUT(a) {
     const e = +a.exposure || 0, bp = Math.min(0.9, Math.max(0, +a.black || 0)), c = +a.contrast || 0, w = +a.warmth || 0;
+    const sh = +a.shadows || 0, hl = +a.highlights || 0;
     const gain = 2 ** e;
     return [1 + 0.25 * w, 1, 1 - 0.25 * w].map((mult) => {
       const t = new Uint8ClampedArray(256);
@@ -31,6 +32,8 @@
         let x = (i / 255) * gain * mult;
         x = (x - bp) / (1 - bp);
         x = (x - 0.5) * (1 + c) + 0.5;
+        x = Math.min(1, Math.max(0, x));
+        x = x + sh * 1.6 * x * (1 - x) ** 2 + hl * 1.6 * x * x * (1 - x);
         t[i] = Math.round(Math.min(1, Math.max(0, x)) * 255);
       }
       return t;
@@ -104,6 +107,22 @@
     const y = Math.min(Math.max(0, Math.round(focus[1] * nh - H / 2)), nh - H);
     return [(x * sw) / nw, (y * sh) / nh, (W * sw) / nw, (H * sh) / nh];
   }
+  /** place(): the photo at (fill scale x zoom) in a W x H area. Per axis: larger than
+      the area -> cropped around the focus; smaller (zoomed out) -> placed, the focus sliding
+      it. Returns the source rectangle and where it lands, in area units. */
+  function place(sw, sh, W, H, focus, zoom = 1) {
+    const z = Math.max(0.05, +zoom || 1), s = Math.max(W / sw, H / sh) * z;
+    let nw = Math.round(sw * s), nh = Math.round(sh * s);
+    if (z >= 1 - 1e-6) { nw = Math.max(W, nw); nh = Math.max(H, nh); }
+    const axis = (n, size, f) => (n >= size
+      ? [Math.min(Math.max(0, Math.round(f * n - size / 2)), n - size), size, 0, true]
+      : [0, n, Math.round((size - n) * (1 - f)), false]);
+    const [x0, cw, dx, cropX] = axis(nw, W, focus[0]), [y0, ch, dy, cropY] = axis(nh, H, focus[1]);
+    const kx = sw / nw, ky = sh / nh;
+    return { src: [x0 * kx, y0 * ky, cw * kx, ch * ky], dst: [dx, dy, cw, ch], s, nw, nh, cropX, cropY };
+  }
+  /** Zoom at which the whole picture shows (it fits the area on its tighter side). */
+  const fitZoom = (sw, sh, W, H) => Math.min(W / sw, H / sh) / Math.max(W / sw, H / sh);
   /** band_window() for ordinary pictures: the central 1/zoom of the width, rows on the subject. */
   function bandWindow(sw, sh, focus, outW, outH, zoom = 1) {
     const cw = sw / Math.max(1, zoom || 1);
@@ -116,8 +135,9 @@
   /** Where the focus can go: with the window this size, centring past these limits
       changes nothing (cover_fit clamps), so the editor keeps the focus inside them. */
   function focusRange(sw, sh, W, H, zoom = 1) {
-    const [, , ww, wh] = coverWindow(sw, sh, W, H, [0.5, 0.5], zoom);
-    return { x: [ww / sw / 2, 1 - ww / sw / 2], y: [wh / sh / 2, 1 - wh / sh / 2], fw: ww / sw, fh: wh / sh };
+    const P = place(sw, sh, W, H, [0.5, 0.5], zoom);
+    const fw = P.src[2] / sw, fh = P.src[3] / sh;
+    return { x: P.cropX ? [fw / 2, 1 - fw / 2] : [0, 1], y: P.cropY ? [fh / 2, 1 - fh / 2] : [0, 1], fw, fh };
   }
 
   /* ------------------------------------------------------------ automatic framing */
@@ -181,6 +201,38 @@
     }
     return [fx0 ?? (bx + bw / 2) / ww, fy0 ?? (by + bh / 2) / hh];
   }
+  /** default_frame(): the window holding the most of the subject's light, zooming out
+      (to 0.7, or until the whole picture shows) until 80% of that light is in. */
+  function defaultFrame(src, W, H, keep = 0.8, floor = 0.7) {
+    const sw = src.width, sh = src.height, s1 = Math.max(W / sw, H / sh), zfit = fitZoom(sw, sh, W, H);
+    const g = lumGrid(src, 200);
+    let L = blur(g.L, g.w, g.h, Math.max(1.5, 0.02 * Math.min(g.w, g.h)));
+    const p30 = pct(L, 30);
+    L = L.map((v) => Math.max(0, v - p30) ** 1.3);
+    let tot = 0;
+    for (const v of L) tot += v;
+    if (tot <= 0) return [0.5, 0.5, 1];
+    const ww = g.w, hh = g.h, I = new Float64Array((ww + 1) * (hh + 1));
+    for (let y = 1; y <= hh; y++) {
+      let row = 0;
+      for (let x = 1; x <= ww; x++) { row += L[(y - 1) * ww + x - 1]; I[y * (ww + 1) + x] = I[(y - 1) * (ww + 1) + x] + row; }
+    }
+    const zmin = Math.max(zfit, floor);
+    let z = 1;
+    for (;;) {
+      const cw = Math.min(1, W / (s1 * z * sw)), ch = Math.min(1, H / (s1 * z * sh));
+      const bw = Math.max(1, Math.min(ww, Math.round(cw * ww))), bh = Math.max(1, Math.min(hh, Math.round(ch * hh)));
+      let best = -1, bx = 0, by = 0, bS = 0;
+      for (let y = 0; y + bh <= hh; y++) for (let x = 0; x + bw <= ww; x++) {
+        const S = I[(y + bh) * (ww + 1) + x + bw] - I[y * (ww + 1) + x + bw] - I[(y + bh) * (ww + 1) + x] + I[y * (ww + 1) + x];
+        const cx = (x + bw / 2) / ww - 0.5, cy = (y + bh / 2) / hh - 0.5, v = S * (1 - 0.9 * (cx * cx + cy * cy));
+        if (v > best) { best = v; bx = x; by = y; bS = S; }
+      }
+      const fx = cw < 0.999 ? (bx + bw / 2) / ww : 0.5, fy = ch < 0.999 ? (by + bh / 2) / hh : 0.5;
+      if (bS / tot >= keep || z <= zmin + 1e-6) return [+fx.toFixed(4), +fy.toFixed(4), +z.toFixed(3)];
+      z = Math.max(zmin, z - 0.05);
+    }
+  }
   /** auto_focus(): centroid of the brightest extended light (for panoramas). */
   function autoFocus(src) {
     const g = lumGrid(src, 384);
@@ -240,18 +292,20 @@
       c.key = key; c.R = rotated(src, ang); c.ob = orientBox(src.width, src.height, ang, z.w / z.h); c.auto = null;
     }
     const [bx, by, bw, bh] = c.ob.box;
-    let f = p.focus;
-    if (!f) {
+    let f = p.focus, zoom = p.zoom || 1;
+    if (!f) {  // frame_for(): automatic position, and zoom unless you set one
       if (!c.auto) {
         const crop = document.createElement("canvas");
         crop.width = Math.max(1, bw); crop.height = Math.max(1, bh);
         crop.getContext("2d").drawImage(c.R, bx, by, bw, bh, 0, 0, bw, bh);
-        c.auto = bestWindow(crop, z.w, z.h);
+        c.auto = defaultFrame(crop, z.w, z.h);
       }
-      f = c.auto;
+      f = c.auto.slice(0, 2);
+      if (p.zoom == null || Math.abs(p.zoom - 1) < 1e-6) zoom = c.auto[2];
     }
-    const win = coverWindow(bw, bh, z.w, z.h, f, p.zoom || 1);
-    return { band: false, src: c.R, box: c.ob.box, focus: f, auto: !p.focus, win, zoom: p.zoom || 1 };
+    const P = place(bw, bh, z.w, z.h, f, zoom);
+    return { band: false, src: c.R, box: c.ob.box, focus: f, auto: !p.focus, P, win: P.src, zoom,
+      fit: fitZoom(bw, bh, z.w, z.h), soft: p.soft ?? 0.06, backdrop: p.backdrop || "blur" };
   }
   /** Draw the photo into a canvas the zone's shape (cw x ch pixels). */
   function draw(ctx, L, z, cw, ch) {
@@ -269,16 +323,45 @@
       }
       return;
     }
-    const [bx, by] = L.box, [x, y, w, h] = L.win;
-    ctx.drawImage(L.src, bx + x, by + y, w, h, 0, 0, cw, ch);
+    const [bx, by, bw, bh] = L.box, [x, y, w, h] = L.P.src, [dx, dy, dw, dh] = L.P.dst.map((v) => v * k);
+    const full = dx <= 0.5 && dy <= 0.5 && dw >= cw - 0.5 && dh >= ch - 0.5;
+    if (!full) {  // backdrop: a blurred, darkened copy (blurred_base) or near-black sky
+      ctx.save();
+      ctx.filter = L.backdrop === "dark" ? "blur(14px) saturate(.75) brightness(.08)" : "blur(14px) saturate(.75) brightness(.4)";
+      const sc = Math.max(cw / bw, ch / bh);
+      ctx.drawImage(L.src, bx, by, bw, bh, (cw - bw * sc) / 2 - 20, (ch - bh * sc) / 2 - 20, bw * sc + 40, bh * sc + 40);
+      ctx.restore();
+    }
+    const t = document.createElement("canvas");
+    t.width = Math.max(1, Math.round(dw)); t.height = Math.max(1, Math.round(dh));
+    const tx = t.getContext("2d");
+    tx.drawImage(L.src, bx + x, by + y, w, h, 0, 0, t.width, t.height);
+    const f = Math.round(Math.max(0, L.soft) * Math.min(t.width, t.height));
+    if (f >= 1) {  // edge_mask(): sides inside the area fade out
+      tx.globalCompositeOperation = "destination-in";
+      const fade = (x0, y0, x1, y1, inside) => {
+        if (!inside) return;
+        const g = tx.createLinearGradient(x0, y0, x1, y1);
+        g.addColorStop(0, "rgba(0,0,0,0)"); g.addColorStop(1, "rgba(0,0,0,1)");
+        tx.fillStyle = g; tx.fillRect(0, 0, t.width, t.height);
+      };
+      const W = L.P.dst[0], wide = cw / k;
+      fade(0, 0, f, 0, L.P.dst[0] > 0);
+      fade(t.width, 0, t.width - f, 0, L.P.dst[0] + L.P.dst[2] < wide - 0.5);
+      fade(0, 0, 0, f, L.P.dst[1] > 0);
+      fade(0, t.height, 0, t.height - f, L.P.dst[1] + L.P.dst[3] < ch / k - 0.5);
+      void W;
+    }
+    ctx.drawImage(t, dx, dy);
   }
   /** Printed sharpness: source pixels across the printed width of the zone. */
-  function ppi(L, z, fullW, srcW) {
-    return (L.win[2] * (fullW / srcW)) / z.inchW;  // full-size pixels across the printed width
+  function ppi(L, z, fullW, srcW) {  // full-size pixels across the printed width of the photo
+    const printedW = L.band ? z.inchW : (L.P.dst[2] / z.w) * z.inchW;
+    return (L.win[2] * (fullW / srcW)) / printedW;
   }
 
-  const api = { PAPERS, TONE, zone, toneChanged, toneLUT, applyTone, angleFor, orientBox, coverWindow, bandWindow,
-    focusRange, bestWindow, autoFocus, toned, rotated, layout, draw, ppi, norm180 };
+  const api = { PAPERS, TONE, zone, toneChanged, toneLUT, applyTone, angleFor, orientBox, coverWindow, place, fitZoom, bandWindow,
+    focusRange, bestWindow, defaultFrame, autoFocus, toned, rotated, layout, draw, ppi, norm180 };
   if (typeof module !== "undefined" && module.exports) module.exports = api;
   else root.PhotoEdit = api;
 })(typeof self !== "undefined" ? self : this);

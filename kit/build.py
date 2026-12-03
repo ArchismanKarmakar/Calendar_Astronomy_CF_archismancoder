@@ -75,8 +75,9 @@ def background(paper, fmt, opt, dpi, kind=None):
     # the key includes a hash of backgrounds.py + the option's layout fields, so
     # changing the code or the manifest never reuses a stale cached background
     import hashlib
-    key = hashlib.sha1((util.file_hash(bg.__file__) + repr((opt.get("fit"), opt.get("focus"), opt.get("zoom"), opt.get("rotate"),
-                                                            sorted((opt.get("adjust") or {}).items()))))
+    key = hashlib.sha1((util.file_hash(bg.__file__) + repr((opt.get("fit"), opt.get("focus"), opt.get("zoom"), util.effective_rotate(opt),
+                                                            sorted((opt.get("adjust") or {}).items()),
+                                                            opt.get("soft"), opt.get("backdrop"))))
                        .encode()).hexdigest()[:8]
     path = f"build/bg/{paper}_{fmt}_{kind}_{opt['slot']}_{opt['id']}_{dpi}_{key}q{JPEG_QUALITY}{'_ph' if ph else ''}.jpg"
     if os.path.exists(path) and os.path.getmtime(path) >= os.path.getmtime(src):
@@ -85,17 +86,19 @@ def background(paper, fmt, opt, dpi, kind=None):
     f = tuple(f) if f else None
     z = float(opt.get("zoom") or 1.0)
     adj = opt.get("adjust") or None  # your tone settings from the website's photo editor
+    lay = dict(soft=float(opt["soft"]) if opt.get("soft") is not None else 0.06,  # edges of a zoomed-out photo
+               backdrop=opt.get("backdrop") or "blur")
     if kind == "plate":
         img = bg.dark_plate(src, W, H)
     elif kind == "cover":
-        rot = opt.get("rotate")
-        img = (bg.full_bleed(src, W, H, f, rotate=rot, zoom=z, adjust=adj) if fmt == "wall"
+        rot = util.effective_rotate(opt)
+        img = (bg.full_bleed(src, W, H, f, rotate=rot, zoom=z, adjust=adj, **lay) if fmt == "wall"
                else bg.full_bleed(src, W, H, f, top=0.35, bottom=0.85, bottom_from=0.45, desk=True, rotate=rot,
-                                  zoom=z, adjust=adj))
+                                  zoom=z, adjust=adj, **lay))
     elif fmt == "wall":
-        img = bg.wall_month(src, W, H, px(b + th * LAYOUT["wall"]["photo_frac"], dpi), opt["fit"], f, z, opt.get("rotate"), adj)
+        img = bg.wall_month(src, W, H, px(b + th * LAYOUT["wall"]["photo_frac"], dpi), opt["fit"], f, z, util.effective_rotate(opt), adj, **lay)
     else:
-        img = bg.desk_month(src, W, H, px(b + tw * LAYOUT["desk"]["panel_frac"], dpi), opt["fit"], f, z, opt.get("rotate"), adj)
+        img = bg.desk_month(src, W, H, px(b + tw * LAYOUT["desk"]["panel_frac"], dpi), opt["fit"], f, z, util.effective_rotate(opt), adj, **lay)
     img.save(path, quality=JPEG_QUALITY, subsampling=0, dpi=(dpi, dpi))
     if not ph:  # print-resolution sanity check
         from PIL import Image
@@ -111,7 +114,7 @@ def background(paper, fmt, opt, dpi, kind=None):
 
 def with_rotation_flag(opt, fmt, paper, cover=False):
     """Mark images the background actually rotated, so the credit can say so (CC BY)."""
-    if not opt.get("rotate"):
+    if not util.effective_rotate(opt):
         return opt
     import backgrounds as bg
     src, ph = photo_for(opt)
@@ -125,7 +128,7 @@ def with_rotation_flag(opt, fmt, paper, cover=False):
     else:
         zw, zh = tw * LAYOUT["desk"]["panel_frac"], th
     try:
-        ang = bg.rotation_for(src, zw, zh, opt["rotate"])
+        ang = bg.rotation_for(src, zw, zh, util.effective_rotate(opt))
     except Exception:
         ang = 0.0
     return dict(opt, rotated=bool(ang))

@@ -33,7 +33,7 @@ def load_srgb(path, need_px):
     return im.convert("RGB")
 
 
-TONE_KEYS = ("exposure", "black", "contrast", "warmth", "saturation")
+TONE_KEYS = ("exposure", "black", "contrast", "shadows", "highlights", "warmth", "saturation")
 
 
 def tone_changed(adj):
@@ -47,6 +47,8 @@ def tone_lut(adj):
     e = float(adj.get("exposure", 0) or 0)
     bp = min(0.9, max(0.0, float(adj.get("black", 0) or 0)))
     c = float(adj.get("contrast", 0) or 0)
+    sh = float(adj.get("shadows", 0) or 0)
+    hl = float(adj.get("highlights", 0) or 0)
     w = float(adj.get("warmth", 0) or 0)
     gain = 2.0 ** e
     out = []
@@ -55,6 +57,8 @@ def tone_lut(adj):
             x = i / 255 * gain * mult
             x = (x - bp) / (1 - bp)
             x = (x - 0.5) * (1 + c) + 0.5
+            x = min(1.0, max(0.0, x))
+            x = x + sh * 1.6 * x * (1 - x) ** 2 + hl * 1.6 * x * x * (1 - x)  # lift/lower darks, brights
             out.append(int(round(min(1.0, max(0.0, x)) * 255)))
     return out
 
@@ -70,6 +74,115 @@ def apply_tone(im, adj):
     if abs(sat - 1.0) > 1e-3:
         im = ImageEnhance.Color(im).enhance(max(0.0, sat))
     return im
+
+
+def place(im, W, H, focus=(0.5, 0.5), zoom=1.0):
+    """The photo at (fill scale x zoom) in a W x H area. On each axis it is either larger
+    than the area (cropped around the focus, as before) or, zoomed out, smaller (placed,
+    the focus sliding it across). Only the part that shows is resampled, so zooming in on
+    a large print copy stays light. Returns (tile, (dx, dy), scale)."""
+    sw, sh = im.size
+    z = max(0.05, float(zoom or 1.0))
+    s = max(W / sw, H / sh) * z
+    nw, nh = round(sw * s), round(sh * s)
+    if z >= 1 - 1e-6:
+        nw, nh = max(W, nw), max(H, nh)
+    fx, fy = focus
+
+    def axis(n, size, f):
+        if n >= size:
+            return min(max(0, round(f * n - size / 2)), n - size), size, 0
+        return 0, n, round((size - n) * (1 - f))
+    x0, cw, dx = axis(nw, W, fx)
+    y0, ch, dy = axis(nh, H, fy)
+    kx, ky = sw / nw, sh / nh
+    tile = im.resize((max(1, cw), max(1, ch)), Image.LANCZOS, box=(x0 * kx, y0 * ky, (x0 + cw) * kx, (y0 + ch) * ky))
+    return tile, (dx, dy), s
+
+
+def edge_mask(tile_size, offset, W, H, soft):
+    """Alpha for a placed photo: its sides that sit inside the area fade out over `soft`
+    of its shorter side; sides on the area's edge stay hard."""
+    tw, th = tile_size
+    dx, dy = offset
+    f = int(round(max(0.0, soft) * min(tw, th)))
+    a = np.ones((th, tw), np.float32)
+    if f < 1:
+        return a
+    if dx > 0:
+        a *= ramp(tw, 0, f, 0, 1, "cos")[None, :]
+    if dx + tw < W:
+        a *= ramp(tw, tw - f, tw, 1, 0, "cos")[None, :]
+    if dy > 0:
+        a *= ramp(th, 0, f, 0, 1, "cos")[:, None]
+    if dy + th < H:
+        a *= ramp(th, th - f, th, 1, 0, "cos")[:, None]
+    return a
+
+
+def subject_weight(im, size=200):
+    """Extended light with the stars blurred away (the same measure as best_window)."""
+    sm = im.copy()
+    sm.thumbnail((size, size))
+    L = _lum(np.asarray(sm).astype(np.float32))
+    L = ndi.gaussian_filter(L, sigma=max(1.5, 0.02 * min(L.shape)))
+    return np.clip(L - np.percentile(L, 30), 0, None) ** 1.3
+
+
+def default_frame(im, W, H, keep=0.8, floor=0.7):
+    """Automatic framing for a W x H area: the window that holds the most of the subject's
+    light, zooming out (down to `floor`, or until the whole picture shows) until at least
+    `keep` of that light is in the picture. Returns (fx, fy, zoom)."""
+    sw, sh = im.size
+    s1 = max(W / sw, H / sh)
+    zfit = min(W / sw, H / sh) / s1
+    L = subject_weight(im)
+    tot = float(L.sum())
+    if tot <= 0:
+        return 0.5, 0.5, 1.0
+    hh, ww = L.shape
+    I = np.pad(L.cumsum(0).cumsum(1), ((1, 0), (1, 0)))
+    zmin = max(zfit, floor)
+    z = 1.0
+    while True:
+        cw, ch = min(1.0, W / (s1 * z * sw)), min(1.0, H / (s1 * z * sh))
+        bw, bh = max(1, min(ww, round(cw * ww))), max(1, min(hh, round(ch * hh)))
+        S = I[bh:, bw:] - I[:-bh, bw:] - I[bh:, :-bw] + I[:-bh, :-bw]
+        yy, xx = np.mgrid[0:S.shape[0], 0:S.shape[1]]
+        cx, cy = (xx + bw / 2) / ww - 0.5, (yy + bh / 2) / hh - 0.5
+        y, x = np.unravel_index(np.argmax(S * (1 - 0.9 * (cx ** 2 + cy ** 2))), S.shape)
+        frac = S[y, x] / tot
+        fx = (x + bw / 2) / ww if cw < 0.999 else 0.5
+        fy = (y + bh / 2) / hh if ch < 0.999 else 0.5
+        if frac >= keep or z <= zmin + 1e-6:
+            return round(float(fx), 4), round(float(fy), 4), round(z, 3)
+        z = max(zmin, z - 0.05)
+
+
+def frame_for(im, W, H, focus, zoom):
+    """Your framing when you set one, otherwise the automatic one. A zoom other than 1
+    with no position keeps that zoom and only finds the position."""
+    if focus is not None and focus[0] is not None:
+        return tuple(focus), float(zoom or 1.0)
+    fx, fy, az = default_frame(im, W, H)
+    z = float(zoom or 1.0)
+    return (fx, fy), (az if abs(z - 1.0) < 1e-6 else z)
+
+
+def put(base, im, W, H, origin, focus, zoom, soft, fade=None):
+    """Place the photo in the W x H area of `base` at `origin`; `fade` (H x W alpha) is
+    the area's own fade-out. Mosaic tile edges dissolve as before."""
+    tile, (dx, dy), s = place(im, W, H, focus, zoom)
+    tile = sharpen_if_downscaled(tile, s)
+    tw, th = tile.size
+    a = edge_mask((tw, th), (dx, dy), W, H, soft)
+    if fade is not None:
+        a = a * fade[dy:dy + th, dx:dx + tw]
+    mo = mosaic_alpha(tile)
+    if mo is not None:
+        a = a * (np.asarray(mo, dtype=np.float32) / 255.0)
+    base.paste(tile, (origin[0] + dx, origin[1] + dy), Image.fromarray((np.clip(a, 0, 1) * 255).astype(np.uint8)))
+    return base
 
 
 def cover_fit(im, w, h, focus=(0.5, 0.5), zoom=1.0):
@@ -354,27 +467,22 @@ def sharpen_if_downscaled(im, scale):
     return im
 
 
-def wall_month(src_path, Wpx, Hpx, photo_px, fit="cover", focus=None, zoom=1.0, rotate=None, adjust=None):
+def wall_month(src_path, Wpx, Hpx, photo_px, fit="cover", focus=None, zoom=1.0, rotate=None, adjust=None,
+               soft=0.06, backdrop="blur"):
     im = apply_tone(load_srgb(src_path, max(Wpx, photo_px) * (2 if fit == "band" else 1)), adjust)
     if fit != "band":
         im, _ = orient(im, Wpx, photo_px, rotate)
-    fx, fy = resolve_focus(im, focus, *((None, None) if fit == "band" else (Wpx, photo_px)))
     mosaic = fit == "band" or mosaic_mask(im) is not None
     # panoramas and mosaics sit on near-black sky: a blurred copy of a wide, bright
     # galaxy would leave grey haze and soft blobs around the band
-    base = blurred_base(im, Wpx, Hpx, dark=0.08 if mosaic else 0.40)
+    base = blurred_base(im, Wpx, Hpx, dark=0.08 if mosaic or backdrop == "dark" else 0.40)
     if fit == "band":
         fx, fy = resolve_focus(im, focus)
         place_band(base, im, Wpx, int(photo_px * 0.74), photo_px * 0.50, fx, fy, zoom)
     else:
-        sharp, s = cover_fit(im, Wpx, photo_px, (fx, fy), zoom)
-        sharp = sharpen_if_downscaled(sharp, s)
+        f, z = frame_for(im, Wpx, photo_px, focus, zoom)
         m = ramp(photo_px, int(photo_px * 0.74), photo_px, 1, 0, "cos")
-        alpha = np.repeat(m[:, None], Wpx, 1)
-        mo = mosaic_alpha(sharp)
-        if mo is not None:
-            alpha = alpha * (np.asarray(mo) / 255.0)
-        base.paste(sharp, (0, 0), Image.fromarray((alpha * 255).astype(np.uint8)))
+        put(base, im, Wpx, photo_px, (0, 0), f, z, soft, np.repeat(m[:, None], Wpx, 1))
     # legibility: strong header gradient + a soft pool behind the month title,
     # then the grid zone darkens so text below the photo always reads.
     top = ramp(Hpx, 0, int(Hpx * 0.25), 0.74, 0.0, "cos")
@@ -386,13 +494,13 @@ def wall_month(src_path, Wpx, Hpx, photo_px, fit="cover", focus=None, zoom=1.0, 
     return scrim(base, alpha.astype(np.float32))
 
 
-def desk_month(src_path, Wpx, Hpx, panel_px, fit="cover", focus=None, zoom=1.0, rotate=None, adjust=None):
+def desk_month(src_path, Wpx, Hpx, panel_px, fit="cover", focus=None, zoom=1.0, rotate=None, adjust=None,
+               soft=0.06, backdrop="blur"):
     im = apply_tone(load_srgb(src_path, max(panel_px, Hpx) * (3 if fit == "band" else 1)), adjust)
     if fit != "band":
         im, _ = orient(im, panel_px, Hpx, rotate)
-    fx, fy = resolve_focus(im, focus, *((None, None) if fit == "band" else (panel_px, Hpx)))
     mosaic = fit == "band" or mosaic_mask(im) is not None
-    base = blurred_base(im, Wpx, Hpx, dark=0.08 if mosaic else 0.30)
+    base = blurred_base(im, Wpx, Hpx, dark=0.08 if mosaic or backdrop == "dark" else 0.30)
     panel = Image.new("RGB", (panel_px, Hpx))
     panel.paste(base.crop((0, 0, panel_px, Hpx)))
     if fit == "band":
@@ -401,12 +509,9 @@ def desk_month(src_path, Wpx, Hpx, panel_px, fit="cover", focus=None, zoom=1.0, 
         place_band(panel, im, panel_px, int(Hpx * 0.70), Hpx * 0.42, fx, fy, max(zoom, 2.4), min_frac=0.9)
         sharp = panel
     else:
-        sharp, s = cover_fit(im, panel_px, Hpx, (fx, fy), zoom)
-        sharp = sharpen_if_downscaled(sharp, s)
-        mo = mosaic_alpha(sharp)
-        if mo is not None:
-            panel.paste(sharp, (0, 0), mo)
-            sharp = panel
+        f, z = frame_for(im, panel_px, Hpx, focus, zoom)
+        put(panel, im, panel_px, Hpx, (0, 0), f, z, soft)
+        sharp = panel
     m = ramp(panel_px, int(panel_px * 0.70), panel_px, 1, 0, "cos")
     mask = Image.fromarray((np.repeat(m[None, :], Hpx, 0) * 255).astype(np.uint8))
     base.paste(sharp, (0, 0), mask)
@@ -419,11 +524,12 @@ def desk_month(src_path, Wpx, Hpx, panel_px, fit="cover", focus=None, zoom=1.0, 
 
 
 def full_bleed(src_path, Wpx, Hpx, focus=None, top=0.55, bottom=0.86, bottom_from=0.52, desk=False, rotate=None,
-               zoom=1.0, adjust=None):
+               zoom=1.0, adjust=None, soft=0.06, backdrop="blur"):
     im = apply_tone(load_srgb(src_path, max(Wpx, Hpx)), adjust)
     im, _ = orient(im, Wpx, Hpx, rotate)
-    img, s = cover_fit(im, Wpx, Hpx, resolve_focus(im, focus, Wpx, Hpx), zoom)
-    img = sharpen_if_downscaled(img, s)
+    f, z = frame_for(im, Wpx, Hpx, focus, zoom)
+    img = blurred_base(im, Wpx, Hpx, dark=0.08 if backdrop == "dark" else 0.40)
+    put(img, im, Wpx, Hpx, (0, 0), f, z, soft)
     a = ramp(Hpx, 0, int(Hpx * 0.30), top, 0, "cos") + ramp(Hpx, int(Hpx * bottom_from), Hpx, 0, bottom, "cos")
     a = np.repeat(np.clip(a, 0, 0.95)[:, None], Wpx, 1)
     # a soft dark pool behind the title block keeps it legible on busy nebulae

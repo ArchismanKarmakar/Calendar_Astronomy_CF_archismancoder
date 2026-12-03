@@ -136,6 +136,26 @@ def site_copies(iid, src, zoom=1.0, quiet=False):
     return out
 
 
+def auto_frames(path, opt):
+    """The engine's automatic framing of a picture for each page shape: [fx, fy, zoom,
+    angle]. The site sends these to the engine as exact values, so a page you never
+    touched prints the way its preview shows."""
+    import backgrounds as bg
+    import build
+    out = {}
+    src = bg.load_srgb(path, 1600)
+    for key, fmt, cover in (("month-wall", "wall", False), ("month-desk", "desk", False),
+                            ("cover-wall", "wall", True), ("cover-desk", "desk", True)):
+        _, tw, th, b = build.PAPERS[("ISO", fmt)]
+        W, H = build.px(tw + 2 * b, 100), build.px(th + 2 * b, 100)
+        if not cover:
+            W, H = (W, build.px(b + th * 0.5, 100)) if fmt == "wall" else (build.px(b + tw * 0.46, 100), H)
+        im, ang = bg.orient(src, W, H, util.effective_rotate(opt))
+        fx, fy, z = bg.default_frame(im, W, H)
+        out[key] = [fx, fy, z, round(float(ang), 2)]
+    return out
+
+
 def library():
     from PIL import Image
     Image.MAX_IMAGE_PIXELS = None
@@ -161,10 +181,8 @@ def library():
                 e["orig_pixels"] = e.get("pixels")
                 e["pixels"] = list(pim.size)  # what actually prints
             e["file"], e["preview"], e["thumb"] = f"library/{iid}.jpg", f"previews/{iid}.jpg", f"thumbs/{iid}.jpg"
-            if o.get("rotate") == "auto":  # the photo editor starts from the angle the engine would choose
-                import backgrounds as bg
-                th_, el_, _ = bg.galaxy_axis(bg.load_srgb(prv, 900))
-                e["axis"] = [round(th_, 2), round(el_, 3)]
+            if o.get("fit") != "band":
+                e["frame"] = auto_frames(prv, o)
             e.pop("pending", None)
             printed += 1
             have += 1
