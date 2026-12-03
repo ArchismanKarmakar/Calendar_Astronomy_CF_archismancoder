@@ -33,9 +33,48 @@ def load_srgb(path, need_px):
     return im.convert("RGB")
 
 
-def cover_fit(im, w, h, focus=(0.5, 0.5)):
+TONE_KEYS = ("exposure", "black", "contrast", "warmth", "saturation")
+
+
+def tone_changed(adj):
+    return bool(adj) and any(abs(float(adj.get(k, 1.0 if k == "saturation" else 0.0)) - (1.0 if k == "saturation" else 0.0)) > 1e-3
+                             for k in TONE_KEYS)
+
+
+def tone_lut(adj):
+    """Per-channel 256-entry tables for exposure (stops), black point, contrast and warmth.
+    The same sums as site/photoedit.js toneLUT(), so the browser preview matches the print."""
+    e = float(adj.get("exposure", 0) or 0)
+    bp = min(0.9, max(0.0, float(adj.get("black", 0) or 0)))
+    c = float(adj.get("contrast", 0) or 0)
+    w = float(adj.get("warmth", 0) or 0)
+    gain = 2.0 ** e
+    out = []
+    for mult in (1 + 0.25 * w, 1.0, 1 - 0.25 * w):
+        for i in range(256):
+            x = i / 255 * gain * mult
+            x = (x - bp) / (1 - bp)
+            x = (x - 0.5) * (1 + c) + 0.5
+            out.append(int(round(min(1.0, max(0.0, x)) * 255)))
+    return out
+
+
+def apply_tone(im, adj):
+    """Your photo adjustments, applied before anything is placed, so the blurred copy
+    behind the grid matches the photo. Light on memory: a lookup table and one blend."""
+    if not tone_changed(adj):
+        return im
+    from PIL import ImageEnhance
+    im = im.point(tone_lut(adj))
+    sat = float(adj.get("saturation", 1.0) if adj.get("saturation") is not None else 1.0)
+    if abs(sat - 1.0) > 1e-3:
+        im = ImageEnhance.Color(im).enhance(max(0.0, sat))
+    return im
+
+
+def cover_fit(im, w, h, focus=(0.5, 0.5), zoom=1.0):
     sw, sh = im.size
-    s = max(w / sw, h / sh)
+    s = max(w / sw, h / sh) * max(1.0, float(zoom or 1.0))
     nw, nh = max(w, round(sw * s)), max(h, round(sh * s))
     im = im.resize((nw, nh), Image.LANCZOS)
     x = min(max(0, round(focus[0] * nw - w / 2)), nw - w)
@@ -161,12 +200,16 @@ def orient(im, zone_w, zone_h, mode):
         theta, elong, _ = galaxy_axis(im)
         if elong < 1.5:
             return im, 0.0
-        ang = theta + (90.0 if zone_h > zone_w else 0.0)
-    else:
-        ang = float(mode)
-    ang = (ang + 90.0) % 180.0 - 90.0
-    if abs(ang) < 4:
-        return im, 0.0
+        ang = (theta + (90.0 if zone_h > zone_w else 0.0) + 90.0) % 180.0 - 90.0
+        if abs(ang) < 4:
+            return im, 0.0
+    else:  # an exact angle you set: any amount, either way round
+        ang = (float(mode) + 180.0) % 360.0 - 180.0
+        if abs(ang) < 0.05:
+            return im, 0.0
+        if abs(abs(ang) - 90) < 0.05 or abs(abs(ang) - 180) < 0.05:  # quarter turns: lossless
+            t = {90: Image.ROTATE_90, -90: Image.ROTATE_270, 180: Image.ROTATE_180, -180: Image.ROTATE_180}[round(ang)]
+            return im.transpose(t), ang
     rot = im.rotate(ang, resample=Image.BICUBIC, expand=True, fillcolor=(0, 0, 0))
     # largest centred rectangle with the zone's aspect that has no empty corners
     W, H = rot.size
@@ -195,8 +238,8 @@ def rotation_for(src_path, zone_w, zone_h, mode):
     if not mode:
         return 0.0
     if mode != "auto":
-        a = (float(mode) + 90.0) % 180.0 - 90.0
-        return 0.0 if abs(a) < 4 else a
+        a = (float(mode) + 180.0) % 360.0 - 180.0
+        return 0.0 if abs(a) < 0.05 else a
     im = load_srgb(src_path, 900)
     theta, elong, _ = galaxy_axis(im)
     if elong < 1.5:
@@ -311,8 +354,8 @@ def sharpen_if_downscaled(im, scale):
     return im
 
 
-def wall_month(src_path, Wpx, Hpx, photo_px, fit="cover", focus=None, zoom=1.0, rotate=None):
-    im = load_srgb(src_path, max(Wpx, photo_px) * (2 if fit == "band" else 1))
+def wall_month(src_path, Wpx, Hpx, photo_px, fit="cover", focus=None, zoom=1.0, rotate=None, adjust=None):
+    im = apply_tone(load_srgb(src_path, max(Wpx, photo_px) * (2 if fit == "band" else 1)), adjust)
     if fit != "band":
         im, _ = orient(im, Wpx, photo_px, rotate)
     fx, fy = resolve_focus(im, focus, *((None, None) if fit == "band" else (Wpx, photo_px)))
@@ -324,7 +367,7 @@ def wall_month(src_path, Wpx, Hpx, photo_px, fit="cover", focus=None, zoom=1.0, 
         fx, fy = resolve_focus(im, focus)
         place_band(base, im, Wpx, int(photo_px * 0.74), photo_px * 0.50, fx, fy, zoom)
     else:
-        sharp, s = cover_fit(im, Wpx, photo_px, (fx, fy))
+        sharp, s = cover_fit(im, Wpx, photo_px, (fx, fy), zoom)
         sharp = sharpen_if_downscaled(sharp, s)
         m = ramp(photo_px, int(photo_px * 0.74), photo_px, 1, 0, "cos")
         alpha = np.repeat(m[:, None], Wpx, 1)
@@ -343,8 +386,8 @@ def wall_month(src_path, Wpx, Hpx, photo_px, fit="cover", focus=None, zoom=1.0, 
     return scrim(base, alpha.astype(np.float32))
 
 
-def desk_month(src_path, Wpx, Hpx, panel_px, fit="cover", focus=None, zoom=1.0, rotate=None):
-    im = load_srgb(src_path, max(panel_px, Hpx) * (3 if fit == "band" else 1))
+def desk_month(src_path, Wpx, Hpx, panel_px, fit="cover", focus=None, zoom=1.0, rotate=None, adjust=None):
+    im = apply_tone(load_srgb(src_path, max(panel_px, Hpx) * (3 if fit == "band" else 1)), adjust)
     if fit != "band":
         im, _ = orient(im, panel_px, Hpx, rotate)
     fx, fy = resolve_focus(im, focus, *((None, None) if fit == "band" else (panel_px, Hpx)))
@@ -358,7 +401,7 @@ def desk_month(src_path, Wpx, Hpx, panel_px, fit="cover", focus=None, zoom=1.0, 
         place_band(panel, im, panel_px, int(Hpx * 0.70), Hpx * 0.42, fx, fy, max(zoom, 2.4), min_frac=0.9)
         sharp = panel
     else:
-        sharp, s = cover_fit(im, panel_px, Hpx, (fx, fy))
+        sharp, s = cover_fit(im, panel_px, Hpx, (fx, fy), zoom)
         sharp = sharpen_if_downscaled(sharp, s)
         mo = mosaic_alpha(sharp)
         if mo is not None:
@@ -375,10 +418,11 @@ def desk_month(src_path, Wpx, Hpx, panel_px, fit="cover", focus=None, zoom=1.0, 
     return scrim(base, alpha.astype(np.float32))
 
 
-def full_bleed(src_path, Wpx, Hpx, focus=None, top=0.55, bottom=0.86, bottom_from=0.52, desk=False, rotate=None):
-    im = load_srgb(src_path, max(Wpx, Hpx))
+def full_bleed(src_path, Wpx, Hpx, focus=None, top=0.55, bottom=0.86, bottom_from=0.52, desk=False, rotate=None,
+               zoom=1.0, adjust=None):
+    im = apply_tone(load_srgb(src_path, max(Wpx, Hpx)), adjust)
     im, _ = orient(im, Wpx, Hpx, rotate)
-    img, s = cover_fit(im, Wpx, Hpx, resolve_focus(im, focus, Wpx, Hpx))
+    img, s = cover_fit(im, Wpx, Hpx, resolve_focus(im, focus, Wpx, Hpx), zoom)
     img = sharpen_if_downscaled(img, s)
     a = ramp(Hpx, 0, int(Hpx * 0.30), top, 0, "cos") + ramp(Hpx, int(Hpx * bottom_from), Hpx, 0, bottom, "cos")
     a = np.repeat(np.clip(a, 0, 0.95)[:, None], Wpx, 1)

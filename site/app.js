@@ -39,6 +39,7 @@ const state = {
   fest: "auto", // "auto" = the city's default festival set, "" = none, or a set key such as "bengali"
   images: {},   // slot -> image id
   extra: {},    // id -> metadata for images added on this site (ESO/ESA lookups and own photos)
+  adjust: {},   // slot -> your framing and tone for that page's photo (photo editor)
 };
 const uploads = new Map(); // own-photo id -> {bytes: ArrayBuffer, ext, url}
 const sent = new Set();    // own photos already handed to the worker
@@ -151,12 +152,14 @@ function restore() {
     if (!i || i.source === "own") state.images[s] = defaults()[s];
   }
   for (const [id, m] of Object.entries(state.extra)) if (m.source === "own") delete state.extra[id];
+  state.adjust = Object.assign({}, saved.adjust || {});
+  for (const s of Object.keys(state.adjust)) if (!SLOTS.includes(s) || state.adjust[s].id !== state.images[s]) delete state.adjust[s];
   fromHash();
   if (!state.code || !cityOf(state.code)) state.code = detectCode();
 }
 function save() {
-  const { code, format, paper, week, dpi, title, subtitle, images, extra, hol, fest } = state;
-  store.set("dse27", { code, format, paper, week, dpi, title, subtitle, images, extra, hol, fest });
+  const { code, format, paper, week, dpi, title, subtitle, images, extra, hol, fest, adjust } = state;
+  store.set("dse27", { code, format, paper, week, dpi, title, subtitle, images, extra, hol, fest, adjust });
 }
 function shareURL() {
   const d = defaults();
@@ -463,6 +466,8 @@ function bindForm() {
     }
   });
   $("#stage-change").addEventListener("click", () => openPicker(stage.slot));
+  $("#stage-adjust").addEventListener("click", () => openEditor(stage.slot));
+  bindEditor();
   $("#build").addEventListener("click", buildAll);
   $("#share").addEventListener("click", async () => {
     const url = shareURL();
@@ -532,7 +537,9 @@ function photo(img, { big = false, cls = "" } = {}) {
 /** How sharply a picture prints on the current page and paper. */
 function printFit(img, slot) {
   if (!IC || !img || !img.pixels || !img.pixels[0]) return null;
-  const ppi = IC.quickPpi(img.pixels[0], img.pixels[1], img.fit, state.format, effPaper(), slot);
+  const a = slot && adjFor(slot);
+  const ppi = a && a.ppi && a.ppi[slotKind(slot)] ? a.ppi[slotKind(slot)]  // measured in the photo editor
+    : IC.quickPpi(img.pixels[0], img.pixels[1], a ? a.fit : img.fit, state.format, effPaper(), slot) / ((a && a.zoom) || 1);
   return { ppi, level: ppi >= 180 ? "pass" : ppi >= 120 ? "warn" : "fail",
     label: ppi >= 240 ? "Print sharp" : ppi >= 180 ? "Sharp" : ppi >= 120 ? "Soft up close" : "Too small" };
 }
@@ -555,10 +562,11 @@ function renderTiles() {
   for (const s of SLOTS) {
     const img = imgInfo(state.images[s]);
     const v = img && img.source === "own" ? ownVerdict(img, s) : null;
-    const bad = v && v.some((x) => x.level === "fail");
+    const ownFit = img && img.source === "own" && adjFor(s) ? printFit(img, s) : null;
+    const bad = (v && v.some((x) => x.level === "fail")) || (ownFit && ownFit.level === "fail");
     const fit = img && img.source !== "own" ? printFit(img, s) : null;
     const flag = bad ? "fail" : fit && fit.level !== "pass" ? fit.level : "";
-    ol.append(h("li", { class: [state.images[s] !== d[s] ? "changed" : "", flag ? "flag-" + flag : "", s === stage.slot ? "on" : ""].join(" ").trim() || null },
+    ol.append(h("li", { class: [state.images[s] !== d[s] ? "changed" : "", adjFor(s) ? "adj" : "", flag ? "flag-" + flag : "", s === stage.slot ? "on" : ""].join(" ").trim() || null },
       h("button", { class: "tile-btn", type: "button", "aria-current": s === stage.slot ? "true" : null,
         onclick: () => (s === stage.slot ? openPicker(s) : showSlot(s)),
         title: s === stage.slot ? "Change this picture" : `Show ${slotName(s)}`,
@@ -647,9 +655,12 @@ async function renderStage() {
   const fmt = state.format;
   $("#stage").dataset.format = fmt;
   $("#stage").dataset.slot = slot === "cover" ? "cover" : "month";
-  const pic = h("button", { class: "sp-photo", type: "button", onclick: () => openPicker(slot),
-    "aria-label": `Change the ${slotName(slot)} picture` }, photo(img, { big: true }),
-    h("span", { class: "sp-swap" }, "Change picture"));
+  const z = PE.zone(fmt, effPaper(), slot);
+  box.style.setProperty("--pg-ar", `${z.page.w} / ${z.page.h}`);
+  box.style.setProperty("--zone", `${((z.kind === "desk" ? z.w / z.page.w : z.h / z.page.h) * 100).toFixed(2)}%`);
+  const swap = h("span", { class: "sp-swap" }, "Adjust photo");
+  const pic = h("button", { class: "sp-photo", type: "button", onclick: () => openEditor(slot),
+    "aria-label": `Adjust the ${slotName(slot)} photo` }, photo(img, { big: true }), swap);
   if (img && img.fit === "band") pic.classList.add("band");
   const credit = h("p", { class: "sp-credit" }, img ? `Image: ${img.credit}` : "");
   let body;
@@ -667,6 +678,11 @@ async function renderStage() {
       h("span", {}, img ? [img.object, img.constellation, hi && hi.alt > 0 ? `highest ${hi.time}` : ""].filter(Boolean).join(" · ") : "")), monthGrid(m, ed), credit];
   }
   box.replaceChildren(...body);
+  if (img) framed(img, slot, paramsFor(slot), box.clientWidth || 400).then((cv) => {
+    if (tok === stageToken && cv) { cv.classList.add("sp-canvas"); pic.insertBefore(cv, swap); }
+  });
+  const ab = $("#stage-adjust");
+  if (ab) ab.textContent = adjFor(slot) ? "Edit adjustments" : "Adjust photo";
   const why = $("#why");
   if (why) {
     why.textContent = whyText(slot, img);
@@ -699,6 +715,386 @@ function monthGrid(m, ed) {
   return g;
 }
 
+/* ------------------------------------------------------------ photo editor */
+// You set how each page's photo sits: fill or band, position, zoom, rotation, and its
+// tone. photoedit.js does the same sums as the engine, so the editor shows what prints.
+const PE = window.PhotoEdit;
+const adjFor = (slot) => { const a = state.adjust[slot]; return a && a.id === state.images[slot] ? a : null; };
+const zoneOf = (slot) => PE.zone(state.format, effPaper(), slot);
+function baseParams(img, slot) {
+  const z = zoneOf(slot), band = img && img.fit === "band";
+  return { fit: band ? "band" : "cover", zoom: (img && img.zoom) || 1,
+    angle: band ? 0 : PE.angleFor(img && img.rotate, img && img.axis, z.w, z.h),
+    focus: (img && img.focus) || null, tone: Object.assign({}, PE.TONE) };
+}
+const paramsFor = (slot) => { const a = adjFor(slot); return a ? JSON.parse(JSON.stringify(a)) : baseParams(imgInfo(state.images[slot]), slot); };
+
+/** A copy of the picture the browser can read pixels from (this site's preview, your
+    upload, or a host that allows it). */
+const editable = new Map();
+function loadEditable(img) {
+  if (!editable.has(img.id)) {
+    const own = img.source === "own";
+    const stored = !own && !img.pending && /^[\w.-]+$/.test(img.id || "");
+    const urls = [...new Set(own ? [uploads.get(img.id)?.url] : [img.preview, stored && `previews/${img.id}.jpg`,
+      img.thumb_url, img.thumb, stored && `thumbs/${img.id}.jpg`])].filter(Boolean);
+    const p = (async () => {
+      for (const u of urls) {
+        try {
+          const el = new Image();
+          if (/^https?:/.test(u)) el.crossOrigin = "anonymous";
+          el.src = u;
+          await el.decode();
+          return el;
+        } catch (e) { /* try the next copy */ }
+      }
+      throw new Error("no readable copy of this picture");
+    })();
+    p.catch(() => editable.delete(img.id));
+    editable.set(img.id, p);
+  }
+  return editable.get(img.id);
+}
+const toneCache = new Map();
+function tonedFor(img, el, tone) {
+  const k = `${img.id}|${JSON.stringify(tone || {})}`;
+  if (!toneCache.has(k)) {
+    toneCache.set(k, PE.toned(el, tone || PE.TONE));
+    while (toneCache.size > 6) toneCache.delete(toneCache.keys().next().value);
+  }
+  return toneCache.get(k);
+}
+const layoutCaches = new WeakMap();
+const cacheOf = (src) => { if (!layoutCaches.has(src)) layoutCaches.set(src, {}); return layoutCaches.get(src); };
+/** A canvas (cssW wide) with the photo framed exactly as it prints in this slot. */
+async function framed(img, slot, p, cssW) {
+  try {
+    const el = await loadEditable(img);
+    const z = zoneOf(slot), src = tonedFor(img, el, p.tone);
+    const L = PE.layout(src, z, p, cacheOf(src));
+    const cv = document.createElement("canvas");
+    cv.width = Math.round(Math.min(1400, cssW * (devicePixelRatio || 1)));
+    cv.height = Math.round((cv.width * z.h) / z.w);
+    PE.draw(cv.getContext("2d"), L, z, cv.width, cv.height);
+    cv.setAttribute("aria-hidden", "true");
+    return cv;
+  } catch (e) { return null; }
+}
+const fitLevel = (ppi) => ({ ppi, level: ppi >= 180 ? "pass" : ppi >= 120 ? "warn" : "fail",
+  label: ppi >= 240 ? "Print sharp" : ppi >= 180 ? "Sharp" : ppi >= 120 ? "Soft up close" : "Too small" });
+
+const ed = { slot: null, img: null, el: null, p: null, base: null, start: null, L: null, src: null, compare: false, raf: 0 };
+async function openEditor(slot) {
+  const img = imgInfo(state.images[slot]);
+  if (!img) return;
+  const dlg = $("#editor");
+  Object.assign(ed, { slot, img, p: paramsFor(slot), base: baseParams(img, slot), compare: false, L: null });
+  ed.start = JSON.stringify(ed.p);
+  $("#ed-title").textContent = `Adjust the ${slotName(slot)} photo`;
+  $("#ed-sub").textContent = `${img.object || img.title || "Your photo"} · drag to move, scroll or pinch to zoom. What you see is what prints.`;
+  const st = $("#ed-stage");
+  st.dataset.format = state.format;
+  st.dataset.slot = slot === "cover" ? "cover" : "month";
+  dlg.showModal();
+  $("#ed-busy").hidden = false;
+  try { ed.el = await loadEditable(img); }
+  catch (e) { $("#ed-busy").textContent = "This picture can't be opened for editing here. Try again in a moment."; return; }
+  $("#ed-busy").hidden = true;
+  await edPage();
+  edPanel();
+  edDraw();
+}
+/* Where the engine prints each piece of text, in % of the page [left, top, width, height],
+   measured from its own PDFs (kit/render.py), and the shading it lays over the photo
+   (kit/backgrounds.py wall_month, desk_month, full_bleed). */
+const PRINT_TEXT = {
+  wall: { title: [5.9, 4.7, 60, 8], meta: [6.1, 4.4, 88, 1], sub: [6.1, 13, 50, 1.3], target: [5.9, 40.4, 49, 7.6],
+    credit: [55, 47.9, 39, 1.4], grid: [6, 50.9, 88, 31.6], list: [6.1, 85.9, 88, 8.6], foot: [6.1, 96.5, 88, 0.8] },
+  desk: { meta: [5.2, 7.5, 30, 1.7], title: [45.6, 8.3, 40, 9], grid: [46.3, 17.4, 48.5, 50.6], list: [47.2, 74.2, 47, 14],
+    target: [3.8, 76.2, 38.5, 14.2], credit: [5.2, 92.5, 34, 3] },
+  coverwall: { brand: [30, 5.3, 40, 1], kicker: [25, 29.9, 50, 1.8], year: [20, 31.2, 60, 17], sub: [25, 48, 50, 1.7],
+    hl: [25, 67.3, 50, 11.5], foot: [20, 94.2, 60, 2.1] },
+  coverdesk: { brand: [30, 8.1, 40, 1.8], kicker: [25, 23.6, 50, 3.1], year: [20, 26.4, 60, 25.5], sub: [25, 51.3, 50, 2.8],
+    hl: [25, 61.1, 50, 14.2], foot: [20, 90.3, 60, 3.7] },
+};
+const INK = "7,9,15";
+const SHADE = {
+  wall: `radial-gradient(42% 7.5% at 30% 8.5%, rgba(${INK},.30), transparent),
+    linear-gradient(rgba(${INK},.74) 0%, rgba(${INK},0) 25%, rgba(${INK},0) 42%, rgba(${INK},.62) 52.5%, rgba(${INK},.62) 80%, rgba(${INK},.78) 100%)`,
+  desk: `linear-gradient(90deg, transparent 37.8%, rgba(${INK},.64) 48.4%),
+    linear-gradient(rgba(${INK},.55), rgba(${INK},0) 14%, rgba(${INK},0) 50%, rgba(${INK},.62)) 0 0 / 47% 100% no-repeat`,
+  coverwall: `radial-gradient(55% 16% at 50% 39%, rgba(${INK},.42), transparent),
+    linear-gradient(rgba(${INK},.55), rgba(${INK},0) 30%, rgba(${INK},0) 52%, rgba(${INK},.86))`,
+  coverdesk: `radial-gradient(55% 16% at 50% 33%, rgba(${INK},.42), transparent),
+    linear-gradient(rgba(${INK},.35), rgba(${INK},0) 30%, rgba(${INK},0) 45%, rgba(${INK},.85))`,
+};
+/** The page as it prints: blurred dark copy, the photo zone, the shading, then the text. */
+async function edPage() {
+  const page = $("#ed-page"), z = zoneOf(ed.slot), img = ed.img, cover = ed.slot === "cover";
+  const kind = cover ? `cover${state.format}` : state.format;
+  page.style.setProperty("--pg-ar", `${z.page.w} / ${z.page.h}`);
+  page.style.setProperty("--ar", String(z.page.w / z.page.h));
+  page.dataset.kind = kind;
+  const box = (k, cls, ...kids) => {
+    const [l, t, w, hh] = PRINT_TEXT[kind][k];
+    return h("div", { class: `ep-t ep-${cls || k}`, style: `left:${l}%;top:${t}%;width:${w}%;height:${hh}%` }, ...kids);
+  };
+  const base = h("canvas", { id: "ed-base", class: "ep-base", "aria-hidden": "true" });
+  const cv = h("canvas", { id: "ed-canvas", tabindex: "0", "aria-label": "The photo: drag to move it, use + and - to zoom" });
+  const zw = z.kind === "desk" ? (z.w / z.page.w) * 100 : 100, zh = z.kind === "wall" ? (z.h / z.page.h) * 100 : 100;
+  const zoneEl = h("div", { class: `ep-zone ep-zone-${z.kind}`, style: `width:${zw}%;height:${zh}%` }, cv);
+  const shade = h("div", { class: "ep-shade", style: `background:${SHADE[kind]}`, "aria-hidden": "true" });
+  const city = cityOf(state.code);
+  const credit = `Image: ${img.credit || ""}`;
+  let text;
+  if (cover) {
+    text = [box("brand", "", "ARCHISMANCODER"), box("kicker", "", (state.title || "The Deep Space Explorer").toUpperCase()),
+      box("year", "", "2027"), box("sub", "", state.subtitle || "An astronomer's Eye on the Cosmos"),
+      box("hl", "", h("b", {}, `2027 HIGHLIGHTS FROM ${city.city.toUpperCase()}`), ...["JAN 3 — Quadrantids peak", "AUG 2 — Total solar eclipse", "AUG 13 — Perseids peak", "DEC 14 — Geminids peak"].map((x) => h("span", {}, x))),
+      box("foot", "", `${city.city} edition · ${credit}`)];
+  } else {
+    const m = +ed.slot, hi = highest(img, m);
+    const tgt = [h("small", {}, `TARGET OF THE MONTH${img.catalog ? ` · ${img.catalog}` : ""}`), h("b", {}, img.object || img.title || "Your photo"),
+      h("span", {}, [img.kind, img.constellation, img.distance].filter(Boolean).join(" · ")),
+      hi ? h("span", {}, `Highest ${hi.time} · ${hi.alt}° up from ${city.city}`) : null];
+    const grid = h("div", { class: "ep-cells" });
+    for (let i = 0; i < 42; i++) grid.append(h("i"));
+    text = state.format === "wall"
+      ? [box("meta", "", `${String(m).padStart(2, "0")} · 2027`), box("title", "", MONTHS[m - 1].toUpperCase()),
+        box("sub", "", "This month's highlight"), box("target", "card", ...tgt), box("credit", "", credit),
+        box("grid", "", grid), box("list", "lines"), box("foot", "", "ARCHISMANCODER · THE DEEP SPACE EXPLORER 2027")]
+      : [box("meta", "", `${city.city.toUpperCase()}`), box("title", "", MONTHS[m - 1].toUpperCase()), box("grid", "", grid),
+        box("list", "lines"), box("target", "card", ...tgt), box("credit", "", credit)];
+  }
+  page.replaceChildren(base, zoneEl, shade, h("div", { class: "ep-text", "aria-hidden": "true" }, ...text));
+  page.classList.toggle("no-text", !$("#ed-text").checked);
+  edPointer(cv);
+}
+function edDraw() {
+  cancelAnimationFrame(ed.raf);
+  ed.raf = requestAnimationFrame(() => {
+    const cv = $("#ed-canvas");
+    if (!cv || !ed.el) return;
+    const p = ed.compare ? ed.base : ed.p, z = zoneOf(ed.slot);
+    const src = tonedFor(ed.img, ed.el, p.tone);
+    const L = PE.layout(src, z, p, cacheOf(src));
+    const r = cv.getBoundingClientRect();
+    const w = Math.round(Math.max(200, r.width) * (devicePixelRatio || 1));
+    if (cv.width !== w) { cv.width = w; cv.height = Math.round((w * z.h) / z.w); }
+    PE.draw(cv.getContext("2d"), L, z, cv.width, cv.height);
+    const bc = $("#ed-base");
+    if (bc) {
+      const pw = 120, ph = Math.round((pw * z.page.h) / z.page.w);
+      if (bc.width !== pw) { bc.width = pw; bc.height = ph; }
+      const x = bc.getContext("2d");
+      x.filter = "blur(3px) saturate(.75) brightness(.4)";
+      x.fillStyle = "#07090F"; x.fillRect(0, 0, pw, ph);
+      x.drawImage(cv, 0, 0, cv.width, cv.height, -6, -6, pw + 12, ph + 12);
+      x.filter = "none";
+    }
+    if (!ed.compare) { ed.L = L; ed.src = src; }
+    edReadouts(L, src, z);
+  });
+}
+function edReadouts(L, src, z) {
+  const img = ed.img, full = img.pixels && img.pixels[0];
+  const q = $("#ed-q");
+  if (full) {
+    const f = fitLevel(PE.ppi(L, z, full, ed.el.naturalWidth || src.width));
+    ed.ppi = Math.round(f.ppi);
+    q.className = `ed-q q-${f.level}`;
+    const paper = (effPaper() === "ISO" ? { wall: "A3", desk: "A5" } : { wall: "Tabloid", desk: "half-letter" })[state.format];
+    q.textContent = `${f.label} · ${ed.ppi} ppi on ${paper}`;
+    q.title = f.level === "fail" ? "Zoomed in too far for a sharp print: zoom out or choose a larger picture." : "";
+  } else { q.textContent = ""; ed.ppi = null; }
+  if (!src.toneOK) q.textContent += " · colour changes can't be previewed for this picture";
+  for (const [k, el] of Object.entries(ed.outs || {})) el.textContent = ed.fmt[k](edGet(k));
+  for (const [k, el] of Object.entries(ed.ins || {})) if (document.activeElement !== el) el.value = edGet(k);
+  $("#ed-auto-pos").disabled = !ed.p.focus;
+  $("#ed-apply").disabled = img.source === "own" && full && ed.ppi < 120;
+  $("#ed-own-warn").hidden = !$("#ed-apply").disabled;
+  for (const r of $$("#ed-panel input[name=ed-fit]")) r.checked = r.value === ed.p.fit;
+  $("#ed-rot").hidden = ed.p.fit === "band";
+}
+const edGet = (k) => (k in PE.TONE ? ed.p.tone[k] : ed.p[k]);
+function edSet(k, v) {
+  if (k in PE.TONE) ed.p.tone[k] = v; else ed.p[k] = v;
+  edDraw();
+}
+/** The controls: framing, light and colour, each a labelled slider (double-click resets). */
+function edPanel() {
+  ed.outs = {}; ed.ins = {}; ed.fmt = {};
+  const pct = (v) => `${v > 0 ? "+" : ""}${Math.round(v * 100)}`;
+  const row = (k, label, min, max, step, fmt, reset) => {
+    ed.fmt[k] = fmt;
+    const id = `ed-${k}`, out = h("output", { for: id }), inp = h("input", { id, type: "range", min, max, step, value: edGet(k) });
+    inp.addEventListener("input", () => edSet(k, +inp.value));
+    const lab = h("label", { for: id, title: "Double-click to reset" }, label);
+    const r = h("div", { class: "ed-row" }, lab, out, inp);
+    r.addEventListener("dblclick", () => { edSet(k, reset); inp.value = reset; });
+    ed.outs[k] = out; ed.ins[k] = inp;
+    return r;
+  };
+  const band = ed.p.fit === "band";
+  $("#ed-framing").replaceChildren(
+    row("zoom", "Zoom", 1, band ? 6 : 4, 0.01, (v) => `${(+v).toFixed(2)}×`, 1),
+    h("div", { id: "ed-rot" },
+      row("angle", "Rotate", -180, 180, 0.1, (v) => `${(+v).toFixed(1)}°`, 0),
+      h("div", { class: "ed-btns" },
+        h("button", { type: "button", class: "chip", onclick: () => edSet("angle", PE.norm180(ed.p.angle + 90)) }, "⟲ 90°"),
+        h("button", { type: "button", class: "chip", onclick: () => edSet("angle", PE.norm180(ed.p.angle - 90)) }, "⟳ 90°"),
+        h("button", { type: "button", class: "chip", onclick: () => edSet("angle", 0) }, "Level"),
+        ed.img.axis ? h("button", { type: "button", class: "chip", title: "Lay the galaxy along the long side",
+          onclick: () => { const z = zoneOf(ed.slot); edSet("angle", PE.angleFor("auto", ed.img.axis, z.w, z.h)); } }, "Align galaxy") : null)),
+    h("div", { class: "ed-btns" },
+      h("button", { type: "button", class: "chip", id: "ed-auto-pos", onclick: () => edSet("focus", null) }, "Centre on subject")));
+  $("#ed-light").replaceChildren(
+    row("exposure", "Exposure", -2, 2, 0.05, (v) => `${v > 0 ? "+" : ""}${(+v).toFixed(2)} EV`, 0),
+    row("black", "Black point", 0, 0.3, 0.005, (v) => `${Math.round(v * 100)}`, 0),
+    row("contrast", "Contrast", -0.5, 0.8, 0.01, pct, 0));
+  $("#ed-colour").replaceChildren(
+    row("saturation", "Saturation", 0, 2, 0.01, (v) => `${Math.round(v * 100)}%`, 1),
+    row("warmth", "Warmth", -1, 1, 0.01, pct, 0));
+}
+/** Auto tone: lift the darkest sky to black and the brightest light to just under white. */
+function edAutoTone() {
+  const c = document.createElement("canvas"), s = Math.min(1, 400 / Math.max(ed.el.naturalWidth, ed.el.naturalHeight));
+  c.width = Math.round(ed.el.naturalWidth * s); c.height = Math.round(ed.el.naturalHeight * s);
+  const x = c.getContext("2d", { willReadFrequently: true });
+  x.drawImage(ed.el, 0, 0, c.width, c.height);
+  let d;
+  try { d = x.getImageData(0, 0, c.width, c.height).data; } catch (e) { return; }
+  const L = new Float32Array(d.length / 4);
+  for (let i = 0, j = 0; j < L.length; i += 4, j++) L[j] = (d[i] * 0.2126 + d[i + 1] * 0.7152 + d[i + 2] * 0.0722) / 255;
+  L.sort();
+  const lo = L[Math.floor(L.length * 0.005)], hi = Math.max(0.05, L[Math.floor(L.length * 0.997)]);
+  const black = Math.min(0.15, Math.max(0, lo * 0.9));
+  const gain = (0.92 * (1 - black) + black) / hi;
+  Object.assign(ed.p.tone, { black: +black.toFixed(3), exposure: +Math.max(-1, Math.min(1.5, Math.log2(gain))).toFixed(2), contrast: 0.08 });
+  edDraw();
+}
+/** Drag to move, wheel or pinch to zoom (about the pointer), arrows and +/- from the keyboard. */
+function edPointer(cv) {
+  const pts = new Map();
+  let last = null, pinch = null;
+  const zoomMax = () => (ed.p.fit === "band" ? 6 : 4);
+  const pan = (dx, dy) => {
+    const L = ed.L, z = zoneOf(ed.slot), r = cv.getBoundingClientRect();
+    if (!L) return;
+    let [fx, fy] = L.focus;
+    if (L.band) {
+      const [, , cw, ch] = L.win, sw = L.src.width, sh = L.src.height;
+      fx -= (dx * cw) / r.width / sw;
+      fy -= (dy * ch) / ((L.bandH * r.width) / z.w) / sh;
+      fx = Math.min(1, Math.max(0, fx)); fy = Math.min(1, Math.max(0, fy));
+    } else {
+      const [, , bw, bh] = L.box, sc = Math.max(z.w / bw, z.h / bh) * (ed.p.zoom || 1);
+      fx -= (dx * z.w) / r.width / (bw * sc);
+      fy -= (dy * z.h) / r.height / (bh * sc);
+      const rg = PE.focusRange(bw, bh, z.w, z.h, ed.p.zoom);
+      fx = Math.min(rg.x[1], Math.max(rg.x[0], fx)); fy = Math.min(rg.y[1], Math.max(rg.y[0], fy));
+    }
+    ed.p.focus = [+fx.toFixed(4), +fy.toFixed(4)];
+    edDraw();
+  };
+  const zoomAt = (k, cx, cy) => {
+    const L = ed.L, r = cv.getBoundingClientRect();
+    if (!L) return;
+    const old = ed.p.zoom || 1, nz = Math.min(zoomMax(), Math.max(1, old * k));
+    if (nz === old) return;
+    // keep the point under the pointer where it is
+    const u = (cx - r.left) / r.width, v = (cy - r.top) / r.height;
+    let [fx, fy] = L.focus;
+    if (!L.band) {
+      const [, , bw, bh] = L.box, [wx, wy, ww, wh] = L.win;
+      const X = wx + u * ww, Y = wy + v * wh, nww = (ww * old) / nz, nwh = (wh * old) / nz;
+      fx = (X - u * nww + nww / 2) / bw; fy = (Y - v * nwh + nwh / 2) / bh;
+      const rg = PE.focusRange(bw, bh, zoneOf(ed.slot).w, zoneOf(ed.slot).h, nz);
+      fx = Math.min(rg.x[1], Math.max(rg.x[0], fx)); fy = Math.min(rg.y[1], Math.max(rg.y[0], fy));
+    } else {
+      const [wx, , ww] = L.win, X = wx + u * ww, nww = (ww * old) / nz;
+      fx = Math.min(1, Math.max(0, (X - u * nww + nww / 2) / L.src.width));
+    }
+    ed.p.zoom = +nz.toFixed(3);
+    ed.p.focus = [+fx.toFixed(4), +fy.toFixed(4)];
+    edDraw();
+  };
+  cv.addEventListener("pointerdown", (e) => {
+    cv.setPointerCapture(e.pointerId);
+    pts.set(e.pointerId, [e.clientX, e.clientY]);
+    last = [e.clientX, e.clientY];
+    cv.classList.add("grabbing");
+    if (pts.size === 2) { const [a, b] = [...pts.values()]; pinch = Math.hypot(a[0] - b[0], a[1] - b[1]); }
+  });
+  cv.addEventListener("pointermove", (e) => {
+    if (!pts.has(e.pointerId)) return;
+    pts.set(e.pointerId, [e.clientX, e.clientY]);
+    if (pts.size === 2 && pinch) {
+      const [a, b] = [...pts.values()], d = Math.hypot(a[0] - b[0], a[1] - b[1]);
+      zoomAt(d / pinch, (a[0] + b[0]) / 2, (a[1] + b[1]) / 2);
+      pinch = d;
+    } else if (pts.size === 1 && last) {
+      pan(e.clientX - last[0], e.clientY - last[1]);
+      last = [e.clientX, e.clientY];
+    }
+  });
+  const up = (e) => { pts.delete(e.pointerId); pinch = null; last = pts.size ? [...pts.values()][0] : null; if (!pts.size) cv.classList.remove("grabbing"); };
+  cv.addEventListener("pointerup", up);
+  cv.addEventListener("pointercancel", up);
+  cv.addEventListener("wheel", (e) => { e.preventDefault(); zoomAt(Math.exp(-e.deltaY * 0.0015), e.clientX, e.clientY); }, { passive: false });
+  cv.addEventListener("dblclick", () => { ed.p.focus = null; ed.p.zoom = 1; edDraw(); });
+  cv.addEventListener("keydown", (e) => {
+    const r = cv.getBoundingClientRect(), step = e.shiftKey ? 40 : 8;
+    const k = { ArrowLeft: [step, 0], ArrowRight: [-step, 0], ArrowUp: [0, step], ArrowDown: [0, -step] }[e.key];
+    if (k) { e.preventDefault(); pan(...k); }
+    else if (e.key === "+" || e.key === "=") { e.preventDefault(); zoomAt(1.1, r.left + r.width / 2, r.top + r.height / 2); }
+    else if (e.key === "-") { e.preventDefault(); zoomAt(1 / 1.1, r.left + r.width / 2, r.top + r.height / 2); }
+  });
+}
+function edApply() {
+  const p = ed.p, slot = ed.slot;
+  const tone = {};
+  for (const [k, v] of Object.entries(PE.TONE)) tone[k] = +(+(p.tone[k] ?? v)).toFixed(3);
+  const out = { id: ed.img.id, fit: p.fit, zoom: +(+p.zoom || 1).toFixed(3), angle: p.fit === "band" ? 0 : +(+p.angle || 0).toFixed(2),
+    focus: p.focus ? p.focus.map((v) => +v.toFixed(4)) : null, tone };
+  const base = baseParams(ed.img, slot);
+  const same = out.fit === base.fit && Math.abs(out.zoom - (base.zoom || 1)) < 1e-3 && Math.abs(out.angle - (base.angle || 0)) < 0.01
+    && JSON.stringify(out.focus) === JSON.stringify(base.focus) && !PE.toneChanged(out.tone);
+  if (same) delete state.adjust[slot];
+  else {
+    out.ppi = Object.assign({}, (state.adjust[slot] && state.adjust[slot].ppi) || {});
+    if (ed.ppi) out.ppi[slotKind(slot)] = ed.ppi;
+    state.adjust[slot] = out;
+  }
+  $("#editor").close();
+  renderTiles();
+  changed();
+}
+function bindEditor() {
+  const dlg = $("#editor");
+  $("#ed-cancel").addEventListener("click", () => dlg.close());
+  $("#ed-apply").addEventListener("click", edApply);
+  $("#ed-reset").addEventListener("click", () => { ed.p = baseParams(ed.img, ed.slot); edPanel(); edDraw(); });
+  $("#ed-autotone").addEventListener("click", edAutoTone);
+  $("#ed-tone-reset").addEventListener("click", () => { ed.p.tone = Object.assign({}, PE.TONE); edDraw(); });
+  $("#ed-text").addEventListener("change", () => $("#ed-page").classList.toggle("no-text", !$("#ed-text").checked));
+  for (const r of $$("#ed-panel input[name=ed-fit]")) r.addEventListener("change", () => {
+    ed.p.fit = r.value; ed.p.focus = null; ed.p.zoom = 1;
+    if (r.value === "band") ed.p.angle = 0;
+    edPanel(); edDraw();
+  });
+  const cmp = $("#ed-compare");
+  const on = (v) => () => { ed.compare = v; cmp.classList.toggle("on", v); edDraw(); };
+  cmp.addEventListener("pointerdown", on(true));
+  for (const ev of ["pointerup", "pointerleave", "pointercancel"]) cmp.addEventListener(ev, on(false));
+  cmp.addEventListener("keydown", (e) => { if (e.key === " " || e.key === "Enter") { e.preventDefault(); on(true)(); } });
+  cmp.addEventListener("keyup", (e) => { if (e.key === " " || e.key === "Enter") on(false)(); });
+  dlg.addEventListener("cancel", (e) => {  // Esc with unsaved changes asks first
+    if (JSON.stringify(ed.p) !== ed.start && !confirm("Discard your changes to this photo?")) e.preventDefault();
+  });
+  new ResizeObserver(() => { if (dlg.open) edDraw(); }).observe($("#ed-stage"));
+}
+
 /* ------------------------------------------------------------ picker */
 const pk = { slot: "01", view: "lib", filter: "suggested", src: "", q: "", focus: null };
 const SRC_FILTERS = [["", "Every source"], ["eso", "ESO"], ["esahubble", "Hubble"], ["esawebb", "Webb"], ["noirlab", "NOIRLab"], ["commons", "Commons"]];
@@ -713,6 +1109,7 @@ function openPicker(slot) {
 $("#picker").addEventListener("click", (e) => { if (e.target.id === "picker") $("#picker").close(); });
 $("#picker").addEventListener("close", () => { if (pk.slot !== stage.slot) { stage.slot = pk.slot; $("#pv-page").value = pk.slot === "cover" ? "cover" : `month:${+pk.slot}`; } renderTiles(); });
 function choose(id, { close = false } = {}) {
+  if (state.images[pk.slot] !== id) delete state.adjust[pk.slot];
   state.images[pk.slot] = id;
   pk.focus = id;
   renderTiles();
@@ -1138,6 +1535,11 @@ function makeSpec(pages, dpi) {
       i._key = i.id; i._ext = "jpg";
       if (urls.length && !fetches.some((f) => f.key === i._key)) fetches.push({ key: i._key, id: i.id, url: urls[0], alts: urls.slice(1) });
     }
+    const a = adjFor(s);
+    if (a) {  // your framing and tone from the photo editor
+      Object.assign(i, { fit: a.fit, zoom: a.zoom, rotate: a.fit === "band" ? null : (a.angle || null), focus: a.focus || null });
+      if (PE.toneChanged(a.tone)) i.adjust = a.tone; else delete i.adjust;
+    }
     images[s] = i;
   }
   const c = cityOf(state.code);
@@ -1229,7 +1631,8 @@ async function buildAll() {
   const bad = SLOTS.filter((s) => {
     const i = imgInfo(state.images[s]);
     const v = i && i.source === "own" ? ownVerdict(i, s) : null;
-    return v && v.some((x) => x.level === "fail");
+    const f = i && i.source === "own" && adjFor(s) ? printFit(i, s) : null;  // zoomed in too far
+    return (v && v.some((x) => x.level === "fail")) || (f && f.level === "fail");
   });
   if (bad.length) {
     $("#warn").hidden = false;

@@ -75,7 +75,8 @@ def background(paper, fmt, opt, dpi, kind=None):
     # the key includes a hash of backgrounds.py + the option's layout fields, so
     # changing the code or the manifest never reuses a stale cached background
     import hashlib
-    key = hashlib.sha1((util.file_hash(bg.__file__) + repr((opt.get("fit"), opt.get("focus"), opt.get("zoom"), opt.get("rotate"))))
+    key = hashlib.sha1((util.file_hash(bg.__file__) + repr((opt.get("fit"), opt.get("focus"), opt.get("zoom"), opt.get("rotate"),
+                                                            sorted((opt.get("adjust") or {}).items()))))
                        .encode()).hexdigest()[:8]
     path = f"build/bg/{paper}_{fmt}_{kind}_{opt['slot']}_{opt['id']}_{dpi}_{key}q{JPEG_QUALITY}{'_ph' if ph else ''}.jpg"
     if os.path.exists(path) and os.path.getmtime(path) >= os.path.getmtime(src):
@@ -83,16 +84,18 @@ def background(paper, fmt, opt, dpi, kind=None):
     f = opt.get("focus")          # None -> automatic subject detection
     f = tuple(f) if f else None
     z = float(opt.get("zoom") or 1.0)
+    adj = opt.get("adjust") or None  # your tone settings from the website's photo editor
     if kind == "plate":
         img = bg.dark_plate(src, W, H)
     elif kind == "cover":
         rot = opt.get("rotate")
-        img = (bg.full_bleed(src, W, H, f, rotate=rot) if fmt == "wall"
-               else bg.full_bleed(src, W, H, f, top=0.35, bottom=0.85, bottom_from=0.45, desk=True, rotate=rot))
+        img = (bg.full_bleed(src, W, H, f, rotate=rot, zoom=z, adjust=adj) if fmt == "wall"
+               else bg.full_bleed(src, W, H, f, top=0.35, bottom=0.85, bottom_from=0.45, desk=True, rotate=rot,
+                                  zoom=z, adjust=adj))
     elif fmt == "wall":
-        img = bg.wall_month(src, W, H, px(b + th * LAYOUT["wall"]["photo_frac"], dpi), opt["fit"], f, z, opt.get("rotate"))
+        img = bg.wall_month(src, W, H, px(b + th * LAYOUT["wall"]["photo_frac"], dpi), opt["fit"], f, z, opt.get("rotate"), adj)
     else:
-        img = bg.desk_month(src, W, H, px(b + tw * LAYOUT["desk"]["panel_frac"], dpi), opt["fit"], f, z, opt.get("rotate"))
+        img = bg.desk_month(src, W, H, px(b + tw * LAYOUT["desk"]["panel_frac"], dpi), opt["fit"], f, z, opt.get("rotate"), adj)
     img.save(path, quality=JPEG_QUALITY, subsampling=0, dpi=(dpi, dpi))
     if not ph:  # print-resolution sanity check
         from PIL import Image
@@ -100,7 +103,7 @@ def background(paper, fmt, opt, dpi, kind=None):
         with Image.open(src) as im:
             sw = im.size[0]
         zone_w_in = (tw if fmt == "wall" else tw * LAYOUT["desk"]["panel_frac"]) / 72
-        eff = sw / zone_w_in
+        eff = sw / zone_w_in / max(1.0, z)
         if eff < 200:
             print(f"   note: {opt['id']} prints at ~{eff:.0f} dpi across the {fmt} photo zone")
     return path, ph

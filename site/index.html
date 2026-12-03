@@ -17,6 +17,7 @@
 <script src="config.js"></script>
 <script src="imgcheck.js" defer></script>
 <script src="commons.js" defer></script>
+<script src="photoedit.js" defer></script>
 <script src="app.js" defer></script>
 <script src="motion.js" defer></script>
 </head>
@@ -142,6 +143,7 @@
         </div>
         <div class="stage-bar">
           <button class="btn primary sm" type="button" id="stage-change">Change picture</button>
+          <button class="btn ghost sm" type="button" id="stage-adjust">Adjust photo</button>
           <button class="btn ghost sm" type="button" id="pv-go">Exact print preview</button>
           <select id="pv-page" class="sr-only" tabindex="-1" aria-hidden="true"></select>
         </div>
@@ -267,6 +269,50 @@
   </div>
   <nav class="pk-rail" id="pk-rail" aria-label="Page"></nav>
   <div class="pk-body" id="pk-body"></div>
+</dialog>
+
+<dialog id="editor" aria-labelledby="ed-title">
+  <div class="ed-top">
+    <div class="pk-heading"><h3 id="ed-title">Adjust the photo</h3><p id="ed-sub"></p></div>
+    <div class="ed-acts">
+      <button class="btn ghost sm" type="button" id="ed-reset" title="Back to the automatic framing and original colours">Reset</button>
+      <button class="btn ghost sm" type="button" id="ed-cancel">Cancel</button>
+      <button class="btn primary sm" type="button" id="ed-apply">Apply</button>
+    </div>
+  </div>
+  <div class="ed-main">
+    <div class="ed-view">
+      <div class="stage ed-stage" id="ed-stage" data-format="wall" data-slot="month">
+        <div class="ed-page" id="ed-page"></div>
+        <p class="ed-busy" id="ed-busy" hidden>Opening the picture…</p>
+      </div>
+      <div class="ed-tools">
+        <button class="chip" type="button" id="ed-compare">Hold to compare</button>
+        <label class="chip"><input type="checkbox" id="ed-text" checked> Show page text</label>
+        <span class="ed-q" id="ed-q" aria-live="polite"></span>
+      </div>
+    </div>
+    <form class="ed-panel" id="ed-panel" onsubmit="return false">
+      <section aria-labelledby="ed-h1">
+        <h4 id="ed-h1">Framing</h4>
+        <div class="seg ed-fit" role="radiogroup" aria-label="How the photo fills its area">
+          <label><input type="radio" name="ed-fit" value="cover"><span>Fill the area</span></label>
+          <label><input type="radio" name="ed-fit" value="band"><span>Wide band</span></label>
+        </div>
+        <div id="ed-framing"></div>
+      </section>
+      <section aria-labelledby="ed-h2">
+        <div class="ed-h"><h4 id="ed-h2">Light</h4><button class="link" type="button" id="ed-autotone">Auto</button></div>
+        <div id="ed-light"></div>
+      </section>
+      <section aria-labelledby="ed-h3">
+        <div class="ed-h"><h4 id="ed-h3">Colour</h4><button class="link" type="button" id="ed-tone-reset">Reset colours</button></div>
+        <div id="ed-colour"></div>
+      </section>
+      <p class="ed-note" id="ed-own-warn" hidden>Zoomed in too far for a sharp print of your photo. Zoom out to apply.</p>
+      <p class="ed-note">Double-click a slider's name to reset it, or the photo to re-centre it. Changed colours are noted in the image credit, as the licence asks.</p>
+    </form>
+  </div>
 </dialog>
 
 <dialog id="lightbox" aria-label="Sample page">

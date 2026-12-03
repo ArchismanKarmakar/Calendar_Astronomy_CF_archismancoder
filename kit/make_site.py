@@ -161,6 +161,10 @@ def library():
                 e["orig_pixels"] = e.get("pixels")
                 e["pixels"] = list(pim.size)  # what actually prints
             e["file"], e["preview"], e["thumb"] = f"library/{iid}.jpg", f"previews/{iid}.jpg", f"thumbs/{iid}.jpg"
+            if o.get("rotate") == "auto":  # the photo editor starts from the angle the engine would choose
+                import backgrounds as bg
+                th_, el_, _ = bg.galaxy_axis(bg.load_srgb(prv, 900))
+                e["axis"] = [round(th_, 2), round(el_, 3)]
             e.pop("pending", None)
             printed += 1
             have += 1

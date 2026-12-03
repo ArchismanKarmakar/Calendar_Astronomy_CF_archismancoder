@@ -391,8 +391,14 @@ def credit_line(img, placeholder):
     lic = img.get("license", "CC BY 4.0")
     if lic:
         parts.append(lic)
+    changes = []  # CC BY asks that changes be indicated
     if img.get("rotated"):
-        parts.append("rotated")  # CC BY asks that changes be indicated
+        changes.append("rotated")
+    import backgrounds as bg
+    if bg.tone_changed(img.get("adjust")):
+        changes.append("colours adjusted")
+    if changes:
+        parts.append(" and ".join(changes))
     return " · ".join(parts)
 
 
